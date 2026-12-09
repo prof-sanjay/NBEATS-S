@@ -30,6 +30,10 @@ Adaptation to STAEformer (decided 2026-12-09):
                   baseline STAEformer checkpoint of the seed, Adam lr 3e-5 with the official weight decay, up to 12
                   epochs, patience 4, the best epoch chosen by the run's own loss on validation (the official
                   N-BEATS-S early stopping also monitors the combined validation loss), then test once.
+                  Official optimiser settings instead: --lr 0.001 --weight_decay 0 (official N-BEATS-S defaults).
+                  --patience 0 turns early stopping off (all epochs run; the best epoch by validation is still the
+                  reported model). last.pt (model, optimiser, RNG states, history) is written after every epoch and
+                  a run with the same name resumes from it; --time_limit_h stops before a session limit.
 
 Usage:
   python train_nbeats_s.py --ckpt <baseline .pt> --seed 42 --dataset PEMS08 --stae <official STAEformer clone, fc49d39>
@@ -201,7 +205,11 @@ def main():
     p.add_argument("--stae", help="official STAEformer folder with lib/ and model/ (default: <AntiZigzag repo>/STAEformer)")
     p.add_argument("--out", default="runs"); p.add_argument("--lam", type=float, default=LAMBDA)
     p.add_argument("--lr", type=float, default=LR); p.add_argument("--epochs", type=int, default=EPOCHS)
-    p.add_argument("--patience", type=int, default=PATIENCE); p.add_argument("--multi_gpu", action="store_true")
+    p.add_argument("--patience", type=int, default=PATIENCE, help="0 = no early stopping")
+    p.add_argument("--multi_gpu", action="store_true")
+    p.add_argument("--weight_decay", type=float, default=None, help="default: the STAEformer config value; official N-BEATS-S: 0")
+    p.add_argument("--time_limit_h", type=float, default=None, help="stop (resumable, last.pt) before this many hours")
+    p.add_argument("--tag", default="", help="suffix of the run name, e.g. official")
     p.add_argument("--act_checkpoint", action="store_true", help="GBA: activation checkpointing (less GPU memory)")
     p.add_argument("--batch_size", type=int, default=None, help="debug only: override the config batch size")
     p.add_argument("--limit", type=int, default=None, help="debug: windows per split")
@@ -222,7 +230,7 @@ def main():
         split = {k: (X[:a.limit], Y[:a.limit]) for k, (X, Y) in split.items()}
     (Xtr, Ytr), (Xva, Yva), (Xte, Yte) = split["train"], split["val"], split["test"]
 
-    run = f"{ds}-nbeatss-lam{a.lam:g}-seed{a.seed}"
+    run = f"{ds}-nbeatss-lam{a.lam:g}-seed{a.seed}" + (f"-{a.tag}" if a.tag else "")
     out_dir = os.path.join(a.out, run); os.makedirs(out_dir, exist_ok=True)
     log = open(os.path.join(out_dir, "train.log"), "a")
     def say(msg):
@@ -231,15 +239,37 @@ def main():
     model = Model(**cfg["model_args"]).to(dev)
     model.load_state_dict(torch.load(a.ckpt, map_location=dev, weights_only=True))
     f = par(model)
-    opt = torch.optim.Adam(model.parameters(), lr=a.lr, weight_decay=cfg.get("weight_decay", 0))
+    wd = cfg.get("weight_decay", 0) if a.weight_decay is None else a.weight_decay
+    opt = torch.optim.Adam(model.parameters(), lr=a.lr, weight_decay=wd)
     bs = cfg.get("batch_size", 64)
-
-    best = val_objective(a.lam, forecasts(f, Xva, scaler, dev), Xva, Yva, scaler, dev)
-    best_state, wait, hist = copy.deepcopy(model.state_dict()), 0, []
-    say(f"run {run} | device {dev} | lam {a.lam} (paper {a.lam / (1 - a.lam):.4f}) | lr {a.lr} | batch {bs} | "
-        f"train windows {len(Xtr)} | start val objective {best:.5f}")
     gen = torch.Generator().manual_seed(a.seed)
-    for ep in range(a.epochs):
+    last_path = os.path.join(out_dir, "last.pt")
+    T_START = time.time()
+
+    if os.path.exists(last_path):       # resume: model, optimiser, epoch, best so far, history and RNG states
+        ck = torch.load(last_path, map_location=dev, weights_only=False)
+        model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); gen.set_state(ck["gen"])
+        torch.set_rng_state(ck["torch_rng"])
+        if torch.cuda.is_available() and ck.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state_all(ck["cuda_rng"])
+        start_ep, best, best_ep, best_state, wait, hist = (ck["epoch"], ck["best"], ck["best_epoch"], ck["best_state"],
+                                                           ck["wait"], ck["hist"])
+        best_tr, best_tr_ep, best_tr_state = ck["best_trained"], ck["best_trained_epoch"], ck["best_trained_state"]
+        say(f"resumed {run} after epoch {start_ep} | best val objective {best:.5f} (epoch {best_ep})")
+    else:
+        start_ep, best_ep, wait, hist = 0, 0, 0, []
+        best_tr, best_tr_ep, best_tr_state = float("inf"), 0, None   # best epoch >= 1 (the start excluded)
+        best = val_objective(a.lam, forecasts(f, Xva, scaler, dev), Xva, Yva, scaler, dev)
+        best_state = copy.deepcopy(model.state_dict())
+        say(f"run {run} | device {dev} x{torch.cuda.device_count() if a.multi_gpu else 1} | lam {a.lam} "
+            f"(paper {a.lam / (1 - a.lam):.4f}) | lr {a.lr} | weight decay {wd} | batch {bs} | epochs {a.epochs} | "
+            f"early stopping {'patience ' + str(a.patience) if a.patience > 0 else 'off'} | train windows {len(Xtr)} | "
+            f"start val objective {best:.5f}")
+
+    stopped, ep_time = False, None
+    for ep in range(start_ep, a.epochs):
+        if a.time_limit_h and ep_time and (time.time() - T_START + 1.2 * ep_time) / 3600 > a.time_limit_h:
+            say(f"time limit: stopped after epoch {ep}; run again with last.pt to continue"); stopped = True; break
         t0 = time.time()
         f.train()
         perm = torch.randperm(len(Xtr) - 1, generator=gen) + 1             # origin i needs i-1
@@ -259,25 +289,44 @@ def main():
         P = forecasts(f, Xva, scaler, dev)
         vobj, vm = val_objective(a.lam, P, Xva, Yva, scaler, dev), metrics(P, Yva)
         hist.append({"epoch": ep + 1, "train_loss": tot / nb, "train_accuracy": tacc / nb, "train_stability": tstab / nb,
-                     "val_objective": vobj, **{f"val_{k}": v for k, v in vm.items()}})
-        say(f"epoch {ep + 1} train {tot / nb:.4f} (acc {tacc / nb:.4f} stab {tstab / nb:.4f}) val obj {vobj:.5f} "
-            f"MAE {vm['MAE']:.4f} revision {vm['revision']:.4f} zigzag {vm['zigzag']:.4f} ({time.time() - t0:.0f}s)")
+                     "val_objective": vobj, **{f"val_{k}": v for k, v in vm.items()}, "seconds": time.time() - t0})
         if vobj < best:
-            best, wait, best_state = vobj, 0, copy.deepcopy(model.state_dict())
+            best, best_ep, wait, best_state = vobj, ep + 1, 0, copy.deepcopy(model.state_dict())
         else:
             wait += 1
-            if wait >= a.patience:
-                break
+        if vobj < best_tr:
+            best_tr, best_tr_ep, best_tr_state = vobj, ep + 1, copy.deepcopy(model.state_dict())
+        ep_time = time.time() - t0
+        say(f"epoch {ep + 1} train {tot / nb:.4f} (acc {tacc / nb:.4f} stab {tstab / nb:.4f}) val obj {vobj:.5f} "
+            f"MAE {vm['MAE']:.4f} revision {vm['revision']:.4f} zigzag {vm['zigzag']:.4f} "
+            f"{'*best*' if best_ep == ep + 1 else ''} ({ep_time:.0f}s)")
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "gen": gen.get_state(),
+                    "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                    "epoch": ep + 1, "best": best, "best_epoch": best_ep, "best_state": best_state, "wait": wait,
+                    "best_trained": best_tr, "best_trained_epoch": best_tr_ep, "best_trained_state": best_tr_state,
+                    "hist": hist}, last_path + ".tmp")
+        os.replace(last_path + ".tmp", last_path)                         # never a half-written last.pt
+        if a.patience > 0 and wait >= a.patience:
+            break
+    if stopped:
+        return
 
     torch.save(best_state, os.path.join(out_dir, "best_state.pt"))
+    if best_tr_state is not None and best_tr_ep != best_ep:     # only when the start checkpoint was the best
+        torch.save(best_tr_state, os.path.join(out_dir, "best_trained_state.pt"))
     model.load_state_dict(best_state)
     res = {"run": run, "dataset": ds, "seed": a.seed, "method": "N-BEATS-S loss (official), fine-tuned",
            "lambda_code": a.lam, "lambda_paper": a.lam / (1 - a.lam), "shifts": SHIFTS, "lr": a.lr,
-           "epochs_run": len(hist), "baseline_ckpt": os.path.basename(a.ckpt),
+           "weight_decay": wd, "batch_windows": bs, "epochs_max": a.epochs, "patience": a.patience,
+           "epochs_run": len(hist), "best_epoch": best_ep,
+           "best_trained_epoch": best_tr_ep, "best_trained_val_objective": best_tr, "baseline_ckpt": os.path.basename(a.ckpt),
            "val": metrics(forecasts(f, Xva, scaler, dev), Yva), "test": metrics(forecasts(f, Xte, scaler, dev), Yte),
            "history": hist}
     json.dump(res, open(os.path.join(out_dir, "result.json"), "w"), indent=1)
     t = res["test"]
+    say(f"best epoch {best_ep} of {len(hist)} (0 = the start checkpoint) | best trained epoch {best_tr_ep} "
+        f"(val objective {best_tr:.5f}; state kept as best_trained_state.pt if it differs, validation only)")
     say(f"TEST  MAE {t['MAE']:.4f}  RMSE {t['RMSE']:.4f}  MAPE {t['MAPE']:.4f}  revision {t['revision']:.4f}  "
         f"zigzag {t['zigzag']:.4f}  FFI(n=12) {t['FFI_n12']:.4f}")
 

@@ -32,7 +32,8 @@ Adaptation to STAEformer (decided 2026-12-09):
                   N-BEATS-S early stopping also monitors the combined validation loss), then test once.
 
 Usage:
-  python train_nbeats_s.py --ckpt <baseline .pt> --seed 42 --dataset PEMS08 --data <folder with data.npz, index.npz>
+  python train_nbeats_s.py --ckpt <baseline .pt> --seed 42 --dataset PEMS08 --stae <official STAEformer clone, fc49d39>
+                           [--data <folder with data.npz, index.npz>]
   python train_nbeats_s.py --check          # compare the loss with the official code, no data needed
 """
 import argparse, copy, json, os, sys, time, types
@@ -131,11 +132,13 @@ def check(seed=0):
 
 
 # ---------------------------------------------------------------- data, model, metrics
-def load(dataset, data_dir, multi_gpu, act_checkpoint=False):
-    """Official STAEformer code from the repo; GBA data through gba/gba_patch.py (on-demand windows, masked
-    metrics), other datasets through the official loader. Returns cfg, model class, splits, scaler, metrics.
-    act_checkpoint (GBA): recompute the attention layers in the backward pass (same maths, less GPU memory);
-    one N-BEATS-S step runs 2 x batch windows, twice the baseline's."""
+def load(dataset, data_dir, multi_gpu, act_checkpoint=False, stae=None):
+    """STAEformer code and data. PEMS08 etc.: the official STAEformer folder `stae` (lib/, model/, unchanged; e.g. a
+    clone of github.com/XDZhelheim/STAEformer at fc49d39) with its official loader, and metrics.py next to this file
+    (an exact copy of AntiZigzag-STAEformer/anti_zigzag/metrics.py, used by every other stabiliser). GBA: through
+    AntiZigzag-STAEformer/gba/gba_patch.py (on-demand windows, masked metrics). Returns cfg, model class, splits,
+    scaler, metrics. act_checkpoint (GBA): recompute the attention layers in the backward pass (same maths, less GPU
+    memory); one N-BEATS-S step runs 2 x batch windows, twice the baseline's."""
     ds = dataset.upper()
     if ds.startswith("GBA"):
         sys.path.insert(0, os.path.join(AZ, "gba"))
@@ -147,8 +150,7 @@ def load(dataset, data_dir, multi_gpu, act_checkpoint=False):
         split = {k: (d["X_" + k], d["Y_" + k]) for k in ("train", "val", "test")}
         metrics = lambda P, Y: gp.masked_all_metrics(Y if isinstance(Y, gp._Windows) else Y.numpy(), P.numpy())
         return cfg, STAEformer, split, d["scaler"], metrics, (lambda m: gp._parallel(m, multi_gpu))
-    sys.path.insert(0, os.path.join(AZ, "anti_zigzag"))
-    repo = os.path.join(AZ, "STAEformer")
+    repo = os.path.abspath(stae or os.path.join(AZ, "STAEformer"))
     try:
         import torchinfo  # noqa: F401   (imported by the official model file, not used here)
     except ImportError:
@@ -156,7 +158,11 @@ def load(dataset, data_dir, multi_gpu, act_checkpoint=False):
     sys.path.insert(0, repo)
     from lib.data_prepare import get_dataloaders_from_index_data
     from model.STAEformer import STAEformer
-    from metrics import all_metrics                        # official masked MAE / RMSSE / MAPE + stability
+    import importlib.util                                  # metrics.py next to this file, by path (no name clash)
+    spec = importlib.util.spec_from_file_location("az_metrics", os.path.join(HERE, "metrics.py"))
+    az_metrics = importlib.util.module_from_spec(spec); spec.loader.exec_module(az_metrics)
+    all_metrics = az_metrics.all_metrics                   # official masked MAE / RMSE / MAPE + stability
+    print(f"STAEformer code: {repo}\nmodel file: {sys.modules['model.STAEformer'].__file__}\ndata: {data_dir}", flush=True)
     cfg = yaml.safe_load(open(os.path.join(repo, "model", "STAEformer.yaml")))[ds]
     tl, vl, sl, scaler = get_dataloaders_from_index_data(data_dir, tod=cfg.get("time_of_day"),
                                                          dow=cfg.get("day_of_week"), batch_size=cfg.get("batch_size", 64))
@@ -191,7 +197,8 @@ def main():
     p.add_argument("--check", action="store_true", help="compare the loss with the official code and exit")
     p.add_argument("--ckpt", help="baseline STAEformer checkpoint (state dict) for this seed")
     p.add_argument("--seed", type=int); p.add_argument("--dataset", default="PEMS08")
-    p.add_argument("--data", help="folder with data.npz and index.npz (default: <repo>/STAEformer/data/<DATASET>)")
+    p.add_argument("--data", help="folder with data.npz and index.npz (default: <stae>/data/<DATASET>)")
+    p.add_argument("--stae", help="official STAEformer folder with lib/ and model/ (default: <AntiZigzag repo>/STAEformer)")
     p.add_argument("--out", default="runs"); p.add_argument("--lam", type=float, default=LAMBDA)
     p.add_argument("--lr", type=float, default=LR); p.add_argument("--epochs", type=int, default=EPOCHS)
     p.add_argument("--patience", type=int, default=PATIENCE); p.add_argument("--multi_gpu", action="store_true")
@@ -204,8 +211,8 @@ def main():
         sys.exit(0 if check() < 1e-5 else 1)
     assert a.ckpt and a.seed is not None, "--ckpt and --seed are required"
     ds = a.dataset.upper()
-    data_dir = a.data or os.path.join(AZ, "STAEformer", "data", ds)
-    cfg, Model, split, scaler, metrics, par = load(ds, data_dir, a.multi_gpu, a.act_checkpoint)
+    data_dir = a.data or os.path.join(a.stae or os.path.join(AZ, "STAEformer"), "data", ds)
+    cfg, Model, split, scaler, metrics, par = load(ds, data_dir, a.multi_gpu, a.act_checkpoint, a.stae)
     if a.batch_size:
         cfg["batch_size"] = a.batch_size
     from lib.utils import seed_everything
